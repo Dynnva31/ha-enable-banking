@@ -1,10 +1,17 @@
 {
   "domain": "enable_banking",
   "name": "Enable Banking",
-  "after_dependencies": ["recorder"],
-  "codeowners": ["@Dynnva31"],
+  "after_dependencies": [
+    "recorder"
+  ],
+  "codeowners": [
+    "@Dynnva31"
+  ],
   "config_flow": true,
-  "dependencies": ["file_upload", "http"],
+  "dependencies": [
+    "file_upload",
+    "http"
+  ],
   "documentation": "https://github.com/Dynnva31/ha-enable-banking",
   "integration_type": "service",
   "iot_class": "cloud_polling",

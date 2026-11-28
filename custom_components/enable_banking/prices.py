@@ -211,10 +211,9 @@ class PriceUpdater:
         isin = str(data["isin"])
         listed = str(data.get("t", "")) in ("etf", "etc")
         if listed:
-            sources = []
-            if data.get("f"):
-                sources.append(lambda: self._ft(FT_ETF, str(data["f"])))
-            sources.append(lambda: self._morningstar(isin, True))
+            # Morningstar's screener mixes up listings of ETFs and ETCs (prices
+            # 5-8 % off seen in Nov 2026), so they come from FT or Yahoo only.
+            sources = [lambda: self._ft(FT_ETF, str(data["f"]))] if data.get("f") else []
         else:
             sources = [lambda: self._morningstar(isin, False), lambda: self._ft(FT_FUND, f"{isin}:EUR")]
         for source in sources:
