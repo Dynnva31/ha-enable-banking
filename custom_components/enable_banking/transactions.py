@@ -85,33 +85,49 @@ def normalize(raw: dict[str, Any], currency: str) -> dict[str, Any] | None:
     tx["bank_status"] = status
     if raw.get("entry_reference") and raw.get("transaction_id") and raw["transaction_id"] != raw["entry_reference"]:
         tx["alt_ref"] = str(raw["transaction_id"])
-    reference = raw.get("entry_reference") or raw.get("transaction_id")
-    if reference:
-        tx["id"] = f"r:{reference}"
-    else:
-        fingerprint = "|".join(
-            str(x) for x in (tx["date"], tx["amount"], tx["currency"], counterparty, description, tx["status"])
-        )
-        tx["id"] = "h:" + hashlib.sha1(fingerprint.encode()).hexdigest()[:20]
+    entry = raw.get("entry_reference")
+    reference = None if entry and _placeholder(entry) else (entry or raw.get("transaction_id"))
+    tx["id"] = f"r:{reference}" if reference and not _placeholder(reference) else _content_id(tx)
     return tx
+
+
+def _placeholder(reference: Any) -> bool:
+    """A reference that identifies nothing: empty or only zeros. Ibercaja
+    sends "0" for every movement on some reads; on the others the same
+    movements carry their real reference."""
+    text = re.sub(r"[^0-9A-Za-z]", "", str(reference or ""))
+    return not text or set(text) <= {"0"}
+
+
+def _content_id(tx: dict[str, Any]) -> str:
+    """The id of a movement the bank gave no usable reference for: its content."""
+    fingerprint = "|".join(
+        str(x) for x in (tx["date"], tx["amount"], tx["currency"], tx.get("counterparty"), tx.get("description"), tx["status"])
+    )
+    return "h:" + hashlib.sha1(fingerprint.encode()).hexdigest()[:20]
 
 
 def normalize_all(raw: list[dict[str, Any]], currency: str) -> list[dict[str, Any]]:
     """Normalize a read. Identical movements without a bank reference (two
     equal card payments the same day, as Trade Republic sends them) would
     share one id and collapse into one: the second gets "#1", the third
-    "#2"... The first keeps the plain id, so stored ids do not change."""
-    result: list[dict[str, Any]] = []
+    "#2"... The first keeps the plain id, so stored ids do not change.
+
+    A reference the bank puts on different movements of the same read is
+    not an identifier: those go by their content instead."""
+    result = [tx for tx in (normalize(item, currency) for item in raw) if tx]
+    shared: dict[str, set[str]] = {}
+    for tx in result:
+        if tx["id"].startswith("r:"):
+            shared.setdefault(tx["id"], set()).add(_content_id(tx))
     seen: dict[str, int] = {}
-    for item in raw:
-        tx = normalize(item, currency)
-        if not tx:
-            continue
+    for tx in result:
+        if len(shared.get(tx["id"], ())) > 1:
+            tx["id"] = _content_id(tx)
         count = seen.get(tx["id"], 0)
         seen[tx["id"]] = count + 1
         if count:
             tx["id"] = f"{tx['id']}#{count}"
-        result.append(tx)
     return result
 
 
@@ -142,11 +158,107 @@ def merge(
         else:
             pending.append(tx)
 
+    reconcile(booked, read={tx["id"] for tx in fetched if tx["status"] == "BOOK"})
     cutoff = (today - timedelta(days=keep_days)).isoformat()
     booked = {k: v for k, v in booked.items() if v.get("date", "") >= cutoff}
     booked_ids = set(booked)
     pending = [tx for tx in pending if tx["id"] not in booked_ids]
     return {"booked": booked, "pending": pending}
+
+
+def _slot(tx: dict[str, Any]) -> tuple[str, float, str]:
+    return (str(tx.get("date") or ""), round(float(tx.get("amount") or 0), 2), str(tx.get("currency") or "").upper())
+
+
+def _fold(text: Any) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip().upper()
+
+
+def _same_text(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Whether two rows of the same day and amount read like one movement:
+    the concept is the same, starts alike or shares a long code (a bank may
+    word a transfer differently from one read to the next)."""
+    who_a, who_b = _fold(a.get("counterparty")), _fold(b.get("counterparty"))
+    if who_a and who_b and who_a != who_b:
+        return False
+    text_a, text_b = _fold(a.get("description")), _fold(b.get("description"))
+    if not text_a or not text_b or text_a == text_b:
+        return True
+    common = 0
+    for x, y in zip(text_a, text_b):
+        if x != y:
+            break
+        common += 1
+    if common >= min(16, len(text_a), len(text_b)):
+        return True
+    return bool(set(re.findall(r"[0-9A-Z]{10,}", text_a)) & set(re.findall(r"[0-9A-Z]{10,}", text_b)))
+
+
+def reconcile(booked: dict[str, dict[str, Any]], *, read: set[str] | None = None, legacy_only: bool = False) -> int:
+    """Leave each movement once in what is stored for an account (in place).
+    Returns how many rows went.
+
+    Some reads of a bank come without usable references (Ibercaja sends "0"
+    for every movement now and then), so the same movement gets stored
+    twice: once under its real reference and once without. Here:
+
+    1. Rows stored under a placeholder reference, or under one reference
+       shared by different movements (ids that depended on their position
+       in the read), go by their content like any row without a reference.
+    2. A row without a reference that a referenced row of the same day,
+       amount and concept already covers is dropped, one for one: two equal
+       payments stay two. Rows of the same read are never paired (`read`:
+       the ids of the read being merged), since one read lists each
+       movement once.
+
+    With `legacy_only`, step 2 only looks at the rows step 1 moved."""
+    removed = 0
+    groups: dict[str, list[str]] = {}
+    for key in booked:
+        if key.startswith("r:"):
+            groups.setdefault(key.split("#")[0], []).append(key)
+    moved: set[str] = set()
+    for base, keys in groups.items():
+        if not _placeholder(base[2:]) and (
+            len({_content_id(booked[k]) for k in keys}) <= 1 or any(booked[k].get("enriched") for k in keys)
+        ):
+            continue
+        for key in sorted(keys, key=lambda k: (len(k), k)):
+            tx = booked.pop(key)
+            new_id = _content_id(tx)
+            if new_id in booked:
+                removed += 1  # the same row is already there by its content
+                continue
+            booked[new_id] = {**tx, "id": new_id}
+            moved.add(new_id)
+
+    in_read = read or set()
+    referenced: dict[tuple[str, float, str], list[str]] = {}
+    for key, tx in booked.items():
+        if key.startswith("r:"):
+            referenced.setdefault(_slot(tx), []).append(key)
+    soft = sorted(k for k in booked if k.startswith("h:") and (not legacy_only or k in moved))
+    used: set[str] = set()
+    for exact in (True, False):
+        for key in soft:
+            tx = booked.get(key)
+            if tx is None:
+                continue
+            for other in sorted(referenced.get(_slot(tx), ())):
+                if other in used or (key in in_read and other in in_read):
+                    continue
+                twin = booked[other]
+                if exact and _fold(tx.get("description")) != _fold(twin.get("description")):
+                    continue
+                if not _same_text(tx, twin):
+                    continue
+                used.add(other)
+                if tx.get("enriched"):
+                    booked[other] = {**twin, **{f: tx[f] for f in _DETAIL_FIELDS if tx.get(f) and not twin.get(f)}, "enriched": True}
+                del booked[key]
+                removed += 1
+                break
+    return removed
 
 
 def from_statement(rows: list[dict[str, Any]], currency: str, before: str | None) -> list[dict[str, Any]]:

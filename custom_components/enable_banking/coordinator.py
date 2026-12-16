@@ -127,6 +127,25 @@ class EnableBankingCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]])
     async def _async_setup(self) -> None:
         self._cache = await self._store.async_load() or {}
         self._tx = await self._tx_store.async_load() or {}
+        await self._async_tidy_transactions()
+
+    async def _async_tidy_transactions(self) -> None:
+        """Movements stored twice by older versions (a read that came with
+        placeholder references) are left once; the past balances rebuilt
+        from them are rebuilt again."""
+        accounts: dict[str, Any] = dict(self._tx.get("accounts") or {})
+        cleaned: list[str] = []
+        for key, stored in accounts.items():
+            booked = dict((stored or {}).get("booked") or {})
+            removed = tx_utils.reconcile(booked, legacy_only=True)
+            if removed or set(booked) != set((stored or {}).get("booked") or {}):
+                accounts[key] = {**stored, "booked": booked}
+                cleaned.append(key)
+                _LOGGER.info("%s: %s movimientos repetidos quitados", key[:8], removed)
+        if cleaned:
+            done = [k for k in (self._tx.get("history_done") or []) if k not in cleaned]
+            self._tx = {**self._tx, "accounts": accounts, "history_done": done}
+            await self._tx_store.async_save(self._tx)
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         before = {key: value.get("amount") for key, value in (self.data or {}).items()}

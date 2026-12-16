@@ -646,3 +646,129 @@ def test_bank_status_says_when_to_renew() -> None:
     assert bank_status("Ibercaja", gone, True, None)["ok"] is False
     assert bank_status("Revolut", None, False, None)["ok"] is False
     assert bank_status("Revolut", None, True, None)["valid_until"] is None
+
+
+def _row(reference, amount, day, text, indicator="DBIT"):
+    row = {"transaction_amount": {"currency": "EUR", "amount": str(amount)}, "credit_debit_indicator": indicator,
+           "status": "BOOK", "booking_date": day, "remittance_information": [text]}
+    if reference is not None:
+        row["entry_reference"] = reference
+    return row
+
+
+def test_a_placeholder_reference_is_no_reference() -> None:
+    """A bank that sends "0" as the reference of every movement: ids go by
+    content, never by the position in the read."""
+    from custom_components.enable_banking.transactions import normalize_all
+
+    read = [_row("0", "7.20", "2026-03-10", "TARJETA PANADERIA SOL"), _row("0", "31.05", "2026-03-10", "TARJETA FERRETERIA LUNA")]
+    first = {t["description"]: t["id"] for t in normalize_all(read, "EUR")}
+    assert all(i.startswith("h:") for i in first.values()) and len(set(first.values())) == 2
+    # A new movement on top moves nothing: each keeps its id.
+    again = {t["description"]: t["id"] for t in normalize_all([_row("0", "3.00", "2026-03-11", "TARJETA KIOSCO")] + read, "EUR")}
+    assert all(again[text] == first[text] for text in first)
+    # Other spellings of "no reference", and a real one.
+    ids = [t["id"] for t in normalize_all([_row("000000", "1", "2026-03-10", "A"), _row(" ", "2", "2026-03-10", "B"),
+                                           _row("7001", "3", "2026-03-10", "C")], "EUR")]
+    assert ids[0].startswith("h:") and ids[1].startswith("h:") and ids[2] == "r:7001"
+    # One reference on different movements of a read identifies none of them.
+    shared = normalize_all([_row("NOTPROVIDED", "1", "2026-03-10", "A"), _row("NOTPROVIDED", "2", "2026-03-10", "B")], "EUR")
+    assert all(t["id"].startswith("h:") for t in shared)
+
+
+def test_a_read_without_references_repeats_nothing() -> None:
+    from datetime import date as d
+
+    from custom_components.enable_banking.transactions import merge, normalize_all
+
+    def read(*rows):
+        return normalize_all(list(rows), "EUR")
+
+    today = d(2026, 3, 12)
+    good = read(_row("7001", "7.20", "2026-03-10", "TARJETA PANADERIA SOL"),
+                _row("7002", "1500.00", "2026-03-10", "NOMINA MARZO", "CRDT"),
+                _row("7003", "2.10", "2026-03-11", "TARJETA CAFE NORTE"),
+                _row("7004", "2.10", "2026-03-11", "TARJETA CAFE NORTE"),
+                _row("7005", "40.00", "2026-03-11", "TRANSFERENCIA DE EMPRESA X 99887766554433 REF", "CRDT"))
+    stored = merge(None, good, today=today, keep_days=1100)
+    assert len(stored["booked"]) == 5
+    # The same movements again, all with reference "0" (and the transfer worded another way).
+    bad = read(_row("0", "7.20", "2026-03-10", "TARJETA PANADERIA SOL"),
+               _row("0", "1500.00", "2026-03-10", "NOMINA MARZO", "CRDT"),
+               _row("0", "2.10", "2026-03-11", "TARJETA CAFE NORTE"),
+               _row("0", "2.10", "2026-03-11", "TARJETA CAFE NORTE"),
+               _row("0", "40.00", "2026-03-11", "TRANSFERENCIA DE EMPRESA X 0001 99887766554433", "CRDT"))
+    after = merge(stored, bad, today=today, keep_days=1100)
+    assert sorted(after["booked"]) == sorted(stored["booked"])
+    # A movement first seen without a reference stays, once, until its reference comes.
+    newer = merge(after, bad + read(_row("0", "9.99", "2026-03-12", "TARJETA LIBRERIA")), today=today, keep_days=1100)
+    assert len(newer["booked"]) == 6
+    again = merge(newer, bad + read(_row("0", "9.99", "2026-03-12", "TARJETA LIBRERIA")), today=today, keep_days=1100)
+    assert len(again["booked"]) == 6
+    final = merge(again, good + read(_row("7006", "9.99", "2026-03-12", "TARJETA LIBRERIA")), today=today, keep_days=1100)
+    assert len(final["booked"]) == 6 and all(k.startswith("r:") for k in final["booked"])
+
+
+def test_two_equal_payments_are_never_merged_into_one() -> None:
+    from datetime import date as d
+
+    from custom_components.enable_banking.transactions import merge, normalize_all
+
+    today = d(2026, 3, 12)
+    # One read lists each movement once: a numbered coffee and an equal one
+    # not numbered yet are two coffees.
+    one_read = normalize_all([_row("7003", "2.10", "2026-03-11", "TARJETA CAFE NORTE"),
+                              _row("0", "2.10", "2026-03-11", "TARJETA CAFE NORTE")], "EUR")
+    stored = merge(None, one_read, today=today, keep_days=1100)
+    assert len(stored["booked"]) == 2
+    assert len(merge(stored, one_read, today=today, keep_days=1100)["booked"]) == 2
+    # Once both are numbered there are still two.
+    both = normalize_all([_row("7003", "2.10", "2026-03-11", "TARJETA CAFE NORTE"),
+                          _row("7004", "2.10", "2026-03-11", "TARJETA CAFE NORTE")], "EUR")
+    final = merge(stored, both, today=today, keep_days=1100)["booked"]
+    assert sorted(final) == ["r:7003", "r:7004"]
+    # Same day and amount but another shop: not the same movement.
+    other = merge({"booked": {"r:7010": normalize_all([_row("7010", "5.00", "2026-03-11", "TARJETA FRUTERIA")], "EUR")[0]}},
+                  normalize_all([_row("0", "5.00", "2026-03-11", "RECIBO GIMNASIO")], "EUR"), today=today, keep_days=1100)
+    assert len(other["booked"]) == 2
+
+
+def test_stored_repeats_are_left_once() -> None:
+    """What older versions stored for a read with reference "0": r:0, r:0#1…"""
+    from custom_components.enable_banking.transactions import normalize_all, reconcile
+
+    good = normalize_all([_row("7001", "7.20", "2026-03-10", "TARJETA PANADERIA SOL"),
+                          _row("7005", "40.00", "2026-03-11", "TRANSFERENCIA DE EMPRESA X 99887766554433 REF", "CRDT"),
+                          _row("7007", "12.00", "2026-03-09", "TARJETA MERCADO")], "EUR")
+    booked = {t["id"]: t for t in good}
+    junk = normalize_all([_row("x", "40.00", "2026-03-11", "TRANSFERENCIA DE EMPRESA X 0001 99887766554433", "CRDT"),
+                          _row("y", "7.20", "2026-03-10", "TARJETA PANADERIA SOL"),
+                          _row("z", "80.00", "2026-03-08", "RECIBO LUZ")], "EUR")
+    for position, tx in enumerate(junk):
+        key = "r:0" if position == 0 else f"r:0#{position}"
+        booked[key] = {**tx, "id": key}
+    assert reconcile(booked, legacy_only=True) == 2
+    # The two repeats went; the one with no twin stays, by its content.
+    assert len(booked) == 4 and sum(1 for k in booked if k.startswith("h:")) == 1
+    assert not any(k.startswith("r:0") for k in booked)
+    assert reconcile(booked, legacy_only=True) == 0
+
+
+async def test_repeats_stored_by_older_versions_go_at_start(hass: HomeAssistant, aioclient_mock, pem) -> None:
+    _mock_api(aioclient_mock)
+    result = await _run_flow(hass, pem)
+    await hass.async_block_till_done()
+    entry = result["result"]
+    coordinator = entry.runtime_data
+    stored = dict(coordinator._tx["accounts"]["hash-1"])
+    twin = next(tx for tx in stored["booked"].values() if tx["id"] == "r:e1")
+    stored["booked"] = {**stored["booked"], "r:0": {**twin, "id": "r:0"}}
+    coordinator._tx = {**coordinator._tx, "accounts": {"hash-1": stored}, "history_done": ["hash-1"]}
+    await coordinator._tx_store.async_save(coordinator._tx)
+    assert len(coordinator.account_transactions("hash-1")) == 4
+
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = entry.runtime_data
+    ids = [tx["id"] for tx in coordinator.account_transactions("hash-1") if tx["status"] == "BOOK"]
+    assert len(ids) == 2 and "r:e1" in ids and "r:0" not in ids
