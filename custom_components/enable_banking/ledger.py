@@ -147,6 +147,9 @@ def collect(hass: HomeAssistant, since: str | None = None) -> dict[str, Any]:
             tx, account=tx["_account"], bank=tx["_bank"], share=tx["_share"], internal=reason is not None
         )
         item["internal_reason"] = reason
+        for extra in ("bank_status", "alt_ref"):
+            if tx.get(extra):
+                item[extra] = tx[extra]
         items.append(item)
 
     items.sort(key=lambda t: (t["status"] == "PDNG", t.get("date") or "", t.get("transaction_date") or ""), reverse=True)

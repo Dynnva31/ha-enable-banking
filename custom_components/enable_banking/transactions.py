@@ -80,6 +80,11 @@ def normalize(raw: dict[str, Any], currency: str) -> dict[str, Any] | None:
     if country:
         tx["country"] = country.upper()[:2]
 
+    # Kept as the bank sent them, to tell apart the rows of a movement the
+    # bank lists more than once (see the audit service).
+    tx["bank_status"] = status
+    if raw.get("entry_reference") and raw.get("transaction_id") and raw["transaction_id"] != raw["entry_reference"]:
+        tx["alt_ref"] = str(raw["transaction_id"])
     reference = raw.get("entry_reference") or raw.get("transaction_id")
     if reference:
         tx["id"] = f"r:{reference}"

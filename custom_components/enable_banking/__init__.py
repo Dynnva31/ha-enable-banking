@@ -59,7 +59,11 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             ],
             "transactions": [
                 {
+                    "id": t["id"],
                     "date": t["date"],
+                    "transaction_date": t.get("transaction_date"),
+                    "bank_status": t.get("bank_status"),
+                    "alt_ref": t.get("alt_ref"),
                     "account": t["account"],
                     "amount": t["amount"],
                     "status": t["status"],
